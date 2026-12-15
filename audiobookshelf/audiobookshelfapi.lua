@@ -187,4 +187,88 @@ function AudiobookshelfApi:getSearchResults(id, search_query)
     return nil
 end
 
+-- Shared GET helper for the browse views below. Returns the decoded JSON table,
+-- or nil on any failure (the reason is logged with `context`).
+function AudiobookshelfApi:getJson(path, context)
+    local sink = {}
+    local request = {
+        url = self.abs_settings:readSetting("server") .. path,
+        method = "GET",
+        headers = {
+            ["Authorization"] = "Bearer " .. self.abs_settings:readSetting("token"),
+            ["User-Agent"] = T("audiobookshelf.koplugin/%1", table.concat(VERSION, ".")),
+        },
+        sink = ltn12.sink.table(sink),
+    }
+    socketutil:set_timeout()
+    local ok, code, _, status = pcall(function() return socket.skip(1, http.request(request)) end)
+    local response = table.concat(sink)
+    socketutil:reset_timeout()
+    if not ok then
+        logger.warn("AudiobookshelfApi: http request failed in", context, code)
+        return nil
+    end
+    if code == 200 and response ~= "" then
+        local decoded, result = pcall(JSON.decode, response, JSON.decode.simple)
+        if decoded and type(result) == "table" then
+            return result
+        end
+        logger.warn("AudiobookshelfApi: could not decode response in", context)
+        return nil
+    end
+    logger.warn("AudiobookshelfApi: request failed in", context, status or code)
+    logger.warn("AudiobookshelfApi: error:", response)
+    return nil
+end
+
+-- Library items matching one server-side filter, e.g. "series.<base64>" or
+-- "authors.<base64>" (see BrowseHelpers.makeFilter). The server accepts only one
+-- filter per request, so ebook-only filtering is done by the caller.
+function AudiobookshelfApi:getFilteredLibraryItems(id, filter, sort)
+    local path = "/api/libraries/" .. id .. "/items?filter=" .. filter
+        .. "&sort=" .. (sort or "media.metadata.title") .. "&limit=0"
+    local result = self:getJson(path, "getFilteredLibraryItems")
+    return result and result.results
+end
+
+-- All series in a library, sorted by name. Each series includes its books.
+-- Paged, because this endpoint returns nothing when limit=0.
+function AudiobookshelfApi:getSeries(id)
+    local all, page, limit = {}, 0, 100
+    while true do
+        local result = self:getJson("/api/libraries/" .. id .. "/series?sort=name&limit=" .. limit .. "&page=" .. page, "getSeries")
+        if not result or type(result.results) ~= "table" then
+            return nil
+        end
+        for _, series in ipairs(result.results) do
+            table.insert(all, series)
+        end
+        local total = tonumber(result.total) or 0
+        if #result.results < limit or #all >= total then
+            break
+        end
+        page = page + 1
+    end
+    return all
+end
+
+-- All collections in a library. Each collection includes its books, in the
+-- order set in Audiobookshelf.
+function AudiobookshelfApi:getCollections(id)
+    local result = self:getJson("/api/libraries/" .. id .. "/collections", "getCollections")
+    return result and result.results
+end
+
+-- All authors in a library, sorted by name.
+function AudiobookshelfApi:getAuthors(id)
+    local result = self:getJson("/api/libraries/" .. id .. "/authors?sort=name", "getAuthors")
+    return result and (result.authors or result.results)
+end
+
+-- The current user's progress for every item they have started.
+function AudiobookshelfApi:getAllMediaProgress()
+    local result = self:getJson("/api/me/progress", "getAllMediaProgress")
+    return result and result.mediaProgress
+end
+
 return AudiobookshelfApi

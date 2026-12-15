@@ -1,5 +1,6 @@
 local AudiobookshelfApi = require("audiobookshelf/audiobookshelfapi")
 local BookDetailsWidget = require("audiobookshelf/bookdetailswidget")
+local BrowseHelpers = require("audiobookshelf/browsehelpers")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
@@ -19,8 +20,19 @@ local AudiobookshelfBrowser = Menu:extend{
 }
 
 -- levels:
--- abs
--- library
+-- abs              list of libraries
+-- library          browse menu: All Books / Series / Authors / Collections
+-- books            all ebooks in the library
+-- series           list of series
+-- series_books     books in one series, in series-number order
+-- authors          list of authors
+-- author_books     books by one author
+-- collections      list of collections
+-- collection_books books in one collection, in collection order
+-- search           search results
+--
+-- Every time a new list is shown the current one is pushed onto self.paths,
+-- so the back arrow (onReturn) can restore it, including the page you were on.
 function AudiobookshelfBrowser:init()
     local config_file = string.gsub(debug.getinfo(1).source, "^@(.+/)[^/]+$", "%1") .. "/../audiobookshelf_config.lua"
     self.abs_settings = LuaSettings:open(config_file)
@@ -28,6 +40,7 @@ function AudiobookshelfBrowser:init()
     self.abs_settings:flush()
     self.show_parent = self
     self.level = "abs"
+    self.current_title = self.title
     if self.item then
     else
         self.item_table = self:genItemTableFromLibraries()
@@ -55,14 +68,68 @@ function AudiobookshelfBrowser:genItemTableFromLibraries()
     return item_table
 end
 
+-- Navigation -----------------------------------------------------------------
+
+-- Show a list. Unless `replace` is set, the current list is remembered first so
+-- the back arrow can return to it.
+function AudiobookshelfBrowser:showList(level, title, item_table, replace)
+    if not replace then
+        table.insert(self.paths, {
+            level = self.level,
+            title = self.current_title,
+            item_table = self.item_table,
+            page = self.page,
+        })
+    end
+    self.level = level
+    self.current_title = title
+    self:setTitleBarLeftIcon(level == "abs" and "appbar.settings" or "appbar.search")
+    self:switchItemTable(title, item_table)
+end
+
+-- Back arrow at the bottom of the list.
+function AudiobookshelfBrowser:onReturn()
+    local previous = table.remove(self.paths)
+    if not previous then return true end
+    self.level = previous.level
+    self.current_title = previous.title
+    self:setTitleBarLeftIcon(previous.level == "abs" and "appbar.settings" or "appbar.search")
+    local itemnumber
+    if previous.page and self.perpage and previous.page > 1 then
+        itemnumber = (previous.page - 1) * self.perpage + 1
+    end
+    self:switchItemTable(previous.title, previous.item_table, itemnumber)
+    return true
+end
+
+function AudiobookshelfBrowser:showError(text)
+    UIManager:show(InfoMessage:new{
+        text = text,
+        timeout = 2,
+    })
+end
+
 function AudiobookshelfBrowser:onMenuSelect(item)
     if item.type == "library" then
-        table.insert(self.paths, {
-            id = item.id,
-            type = "library",
-            name = item.text
-        })
-        self:openLibrary(item.id, item.text)
+        self.library_id = item.id
+        self.library_name = item.text
+        self:openLibraryMenu()
+    elseif item.type == "view" then
+        if item.view == "books" then
+            self:openLibrary(self.library_id, self.library_name .. " - " .. _("All Books"))
+        elseif item.view == "series" then
+            self:openSeriesList()
+        elseif item.view == "authors" then
+            self:openAuthorList()
+        elseif item.view == "collections" then
+            self:openCollectionList()
+        end
+    elseif item.type == "series" then
+        self:openSeries(item.id, item.text)
+    elseif item.type == "author" then
+        self:openAuthor(item.id, item.text)
+    elseif item.type == "collection" then
+        self:openCollection(item.text, item.books)
     elseif item.type == "book" then
         -- Pass a zero-argument closure so the child calls the parent correctly
         local bookdetailswidget = BookDetailsWidget:new{
@@ -79,7 +146,7 @@ end
 function AudiobookshelfBrowser:onLeftButtonTap()
     if self.level == "abs" then
         self:configAudiobookshelf()
-    elseif self.level == "library" then
+    else
         self:ShowSearch()
     end
 end
@@ -180,53 +247,175 @@ function AudiobookshelfBrowser:search()
     end
 end
 
-function AudiobookshelfBrowser:loadLibrarySearch(search)
-    local tbl = {}
-    local libraryItems = AudiobookshelfApi:getSearchResults(self.library_id, search)
-    if not libraryItems or not libraryItems.book then
-        UIManager:show(InfoMessage:new{
-            text = _("Search failed. Check network and settings."),
-            timeout = 2,
-        })
-        return
-    end
-    logger.warn(libraryItems)
-    for _, item in ipairs(libraryItems.book) do
-        table.insert(tbl, {
-            id = item.libraryItem.id,
-            text = item.libraryItem.media.metadata.title,
-            mandatory = item.libraryItem.media.metadata.authorName,
-            type = "book"
-        })
-    end
+-- Reading progress ------------------------------------------------------------
 
-    self:setTitleBarLeftIcon("appbar.search")
-    self:switchItemTable("Search Results", tbl)
+-- Progress for every item the user has started, indexed for BrowseHelpers.
+-- On failure the lists still load, just without read markers.
+function AudiobookshelfBrowser:loadProgressIndex()
+    local progress = AudiobookshelfApi:getAllMediaProgress()
+    if not progress then
+        logger.warn("AudiobookshelfBrowser: could not load reading progress; showing lists without read markers")
+        return {}
+    end
+    return BrowseHelpers.indexProgress(progress)
 end
 
-function AudiobookshelfBrowser:openLibrary(id, name)
+-- Build book rows. `in_series` shows "[3] Title" using each item's series number.
+function AudiobookshelfBrowser:bookRows(items, in_series)
+    local progress = self:loadProgressIndex()
     local tbl = {}
+    for _, item in ipairs(items) do
+        table.insert(tbl, BrowseHelpers.bookRow(item, {
+            progress = progress,
+            in_series = in_series,
+            sequence = in_series and BrowseHelpers.seriesSequence(item) or nil,
+        }))
+    end
+    return tbl
+end
+
+-- Lists -------------------------------------------------------------------------
+
+function AudiobookshelfBrowser:loadLibrarySearch(search)
+    local libraryItems = AudiobookshelfApi:getSearchResults(self.library_id, search)
+    if not libraryItems or not libraryItems.book then
+        self:showError(_("Search failed. Check network and settings."))
+        return
+    end
+    local items = {}
+    for _, result in ipairs(libraryItems.book) do
+        if result.libraryItem then
+            table.insert(items, result.libraryItem)
+        end
+    end
+    -- a second search from the results page replaces the results instead of stacking them
+    self:showList("search", _("Search Results"), self:bookRows(items, false), self.level == "search")
+end
+
+-- The browse menu shown after picking a library.
+function AudiobookshelfBrowser:openLibraryMenu()
+    local tbl = {
+        { text = _("All Books"), type = "view", view = "books" },
+        { text = _("Series"), type = "view", view = "series" },
+        { text = _("Authors"), type = "view", view = "authors" },
+        { text = _("Collections"), type = "view", view = "collections" },
+    }
+    self:showList("library", self.library_name, tbl)
+    return true
+end
+
+-- All ebooks in the library, A to Z by title.
+function AudiobookshelfBrowser:openLibrary(id, name)
     local libraryItems = AudiobookshelfApi:getLibraryItems(id)
     if not libraryItems then
-        UIManager:show(InfoMessage:new{
-            text = _("Could not load library. Check network and settings."),
-            timeout = 2,
-        })
+        self:showError(_("Could not load library. Check network and settings."))
         return false
     end
-    for _, item in ipairs(libraryItems) do
-        table.insert(tbl, {
-            id = item.id,
-            text = item.media.metadata.title,
-            mandatory = item.media.metadata.authorName,
-            type = "book"
-        })
-    end
+    self:showList("books", name, self:bookRows(libraryItems, false))
+    return true
+end
 
-    self.library_id = id
-    self.level = "library"
-    self:setTitleBarLeftIcon("appbar.search")
-    self:switchItemTable(name, tbl)
+-- Series that contain at least one ebook, A to Z.
+function AudiobookshelfBrowser:openSeriesList()
+    local series_list = AudiobookshelfApi:getSeries(self.library_id)
+    if not series_list then
+        self:showError(_("Could not load series. Check network and settings."))
+        return false
+    end
+    local tbl = {}
+    for _, series in ipairs(series_list) do
+        local ebook_count = #BrowseHelpers.ebooksOnly(series.books)
+        if ebook_count > 0 then
+            table.insert(tbl, {
+                id = series.id,
+                text = series.name,
+                mandatory = tostring(ebook_count),
+                type = "series",
+            })
+        end
+    end
+    self:showList("series", self.library_name .. " - " .. _("Series"), tbl)
+    return true
+end
+
+-- Ebooks in one series, in series-number order (books without a number last).
+function AudiobookshelfBrowser:openSeries(series_id, series_name)
+    local filter = BrowseHelpers.makeFilter("series", series_id)
+    local items = AudiobookshelfApi:getFilteredLibraryItems(self.library_id, filter, "sequence")
+    if not items then
+        self:showError(_("Could not load series. Check network and settings."))
+        return false
+    end
+    self:showList("series_books", series_name, self:bookRows(BrowseHelpers.ebooksOnly(items), true))
+    return true
+end
+
+-- Authors with at least one ebook, A to Z by first name.
+function AudiobookshelfBrowser:openAuthorList()
+    local authors = AudiobookshelfApi:getAuthors(self.library_id)
+    local ebook_items = authors and AudiobookshelfApi:getLibraryItems(self.library_id)
+    if not authors or not ebook_items then
+        self:showError(_("Could not load authors. Check network and settings."))
+        return false
+    end
+    local counts = BrowseHelpers.countEbooksPerAuthor(authors, ebook_items)
+    local tbl = {}
+    for _, author in ipairs(authors) do
+        local n = counts[author.id] or 0
+        if n > 0 then
+            table.insert(tbl, {
+                id = author.id,
+                text = author.name,
+                mandatory = tostring(n),
+                type = "author",
+            })
+        end
+    end
+    self:showList("authors", self.library_name .. " - " .. _("Authors"), tbl)
+    return true
+end
+
+-- Ebooks by one author, A to Z by title.
+function AudiobookshelfBrowser:openAuthor(author_id, author_name)
+    local filter = BrowseHelpers.makeFilter("authors", author_id)
+    local items = AudiobookshelfApi:getFilteredLibraryItems(self.library_id, filter, "media.metadata.title")
+    if not items then
+        self:showError(_("Could not load author. Check network and settings."))
+        return false
+    end
+    self:showList("author_books", author_name, self:bookRows(BrowseHelpers.ebooksOnly(items), false))
+    return true
+end
+
+-- Collections with at least one ebook, A to Z.
+function AudiobookshelfBrowser:openCollectionList()
+    local collections = AudiobookshelfApi:getCollections(self.library_id)
+    if not collections then
+        self:showError(_("Could not load collections. Check network and settings."))
+        return false
+    end
+    local tbl = {}
+    for _, collection in ipairs(collections) do
+        local ebooks = BrowseHelpers.ebooksOnly(collection.books)
+        if #ebooks > 0 then
+            table.insert(tbl, {
+                id = collection.id,
+                text = collection.name,
+                mandatory = tostring(#ebooks),
+                type = "collection",
+                books = ebooks,
+            })
+        end
+    end
+    BrowseHelpers.sortByName(tbl, "text")
+    self:showList("collections", self.library_name .. " - " .. _("Collections"), tbl)
+    return true
+end
+
+-- Ebooks in one collection, in the order set in Audiobookshelf.
+-- The books come with the collection list, so no extra request is needed.
+function AudiobookshelfBrowser:openCollection(name, books)
+    self:showList("collection_books", name, self:bookRows(books or {}, false))
     return true
 end
 
