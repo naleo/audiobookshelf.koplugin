@@ -45,12 +45,14 @@ function AudiobookshelfApi:getLibraries()
     return nil
 end
 
-function AudiobookshelfApi:getLibraryItems(id)
+-- opts.include_audio: also return items without an ebook (audiobooks); the
+-- caller decides what to show.
+function AudiobookshelfApi:getLibraryItems(id, opts)
     local sink = {}
     -- this is "ebooks" base64 encoded, and the URL encoded, to only return library items with ebooks
-    local filters = "ebooks." .. "ZWJvb2s%3D"
+    local filters = (opts and opts.include_audio) and "" or ("filter=ebooks." .. "ZWJvb2s%3D&")
     local request = {
-        url = self.abs_settings:readSetting("server") .. "/api/libraries/" .. id .. "/items?filter=" .. filters .. "&sort=media.metadata.title&limit=0",
+        url = self.abs_settings:readSetting("server") .. "/api/libraries/" .. id .. "/items?" .. filters .. "sort=media.metadata.title&limit=0",
         method = "GET",
         headers = {
             ["Authorization"] = "Bearer " .. self.abs_settings:readSetting("token"),
@@ -223,7 +225,7 @@ end
 
 -- Library items matching one server-side filter, e.g. "series.<base64>" or
 -- "authors.<base64>" (see BrowseHelpers.makeFilter). The server accepts only one
--- filter per request, so ebook-only filtering is done by the caller.
+-- filter per request, so the caller decides which items to show.
 function AudiobookshelfApi:getFilteredLibraryItems(id, filter, sort)
     local path = "/api/libraries/" .. id .. "/items?filter=" .. filter
         .. "&sort=" .. (sort or "media.metadata.title") .. "&limit=0"

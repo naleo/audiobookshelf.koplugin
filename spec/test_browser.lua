@@ -46,6 +46,8 @@ local function make_item(id, title, author, series_name, opts)
         media = {
             id = "book-" .. id,
             ebookFormat = (not opts.audio_only) and "epub" or nil,
+            numAudioFiles = opts.audio_only and 3 or 0,
+            size = opts.audio_only and (300 * 1024 * 1024) or 1024 * 1024,
             metadata = { title = title, authorName = author, seriesName = series_name, series = opts.series },
         },
     }
@@ -59,6 +61,9 @@ local fixtures = {
         make_item("3", "Equal Rites", "Terry Pratchett", "Discworld #3"),
     },
     series = {
+        { id = "s-empty", name = "Empty Series", books = {
+            { id = "e1", media = { metadata = { title = "Supplementary only" } } },
+        } },
         { id = "s-disc", name = "Discworld", books = {
             make_item("3", "Equal Rites", "Terry Pratchett", "Discworld #3"),
             make_item("1", "Mort", "Terry Pratchett", "Discworld #4"),
@@ -73,6 +78,7 @@ local fixtures = {
         make_item("1", "Mort", "Terry Pratchett", "Discworld #4", { series = { id = "s-disc", name = "Discworld", sequence = "4" } }),
         make_item("9", "Audio Only", "Terry Pratchett", "Discworld #5", { audio_only = true, series = { id = "s-disc", sequence = "5" } }),
     },
+    all_items = nil, -- filled in below
     authors = {
         { id = "a-sb", name = "Stephen Baxter" },
         { id = "a-nb", name = "No Ebooks Person" },
@@ -92,10 +98,27 @@ local fixtures = {
     },
 }
 
+fixtures.all_items = {
+    fixtures.all_ebooks[1],
+    make_item("9", "Audio Only", "Terry Pratchett", "Discworld #5", { audio_only = true }),
+    fixtures.all_ebooks[2],
+    fixtures.all_ebooks[3],
+    make_item("10", "Listen", "Someone", "Only Audio Series #1", { audio_only = true }),
+    { id = "e1", media = { metadata = { title = "Supplementary only", authorName = "Ghost" } } },
+}
+fixtures.authors[#fixtures.authors + 1] = { id = "a-so", name = "Someone" }
+fixtures.authors[#fixtures.authors + 1] = { id = "a-gh", name = "Ghost" }
+fixtures.progress[#fixtures.progress + 1] = { libraryItemId = "9", mediaItemId = "book-9", isFinished = false, progress = 0.3 }
+
 local FakeApi = {}
 local function record(name, ...) table.insert(api_calls, { name = name, args = { ... } }) end
 function FakeApi:getLibraries() record("getLibraries"); return not fail.getLibraries and fixtures.libraries or nil end
-function FakeApi:getLibraryItems(id) record("getLibraryItems", id); return not fail.getLibraryItems and fixtures.all_ebooks or nil end
+function FakeApi:getLibraryItems(id, opts)
+    record("getLibraryItems", id, opts)
+    if fail.getLibraryItems then return nil end
+    if opts and opts.include_audio then return fixtures.all_items end
+    return fixtures.all_ebooks
+end
 function FakeApi:getSearchResults(id, q)
     record("getSearchResults", id, q)
     return { book = { { libraryItem = fixtures.all_ebooks[1] } } }
@@ -168,12 +191,12 @@ t.test("picking a library shows the browse menu", function()
     t.eq(#b.paths, 1)
 end)
 
-t.test("Series list hides series without ebooks and counts ebooks only", function()
+t.test("Series list counts all books and hides series with no books", function()
     local b = Browser:new{}
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[2])
     t.eq(b.level, "series")
-    t.eq(texts(b.item_table), "Discworld | 2")
+    t.eq(texts(b.item_table), "Discworld | 3\nOnly Audio Series | 1")
 end)
 
 t.test("a series lists ebooks in series order with numbers and read markers", function()
@@ -188,7 +211,8 @@ t.test("a series lists ebooks in series order with numbers and read markers", fu
     t.eq(b.shown_title, "Discworld")
     t.eq(texts(b.item_table),
         "[3] Equal Rites | Terry Pratchett (" .. TICK .. ")\n" ..
-        "[4] Mort | Terry Pratchett (45%)")
+        "[4] Mort | Terry Pratchett (45%)\n" ..
+        "[5] Audio Only (audio, 300 MB) | Terry Pratchett (30%)")
 end)
 
 t.test("back arrow walks back through every level", function()
@@ -226,36 +250,56 @@ t.test("back arrow returns to the page you were on", function()
     t.eq(b.page, 3)
 end)
 
-t.test("All Books shows series names in brackets", function()
+t.test("All Books includes audiobooks, marked with their size", function()
     local b = Browser:new{}
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[1])
+    t.eq(last_call("getLibraryItems").args[2].include_audio, true)
     t.eq(b.shown_title, "Ebooks - All Books")
     t.eq(texts(b.item_table),
         "[Discworld #4] Mort | Terry Pratchett (45%)\n" ..
+        "[Discworld #5] Audio Only (audio, 300 MB) | Terry Pratchett (30%)\n" ..
         "The Long Earth | Terry Pratchett, Stephen Baxter\n" ..
-        "[Discworld #3] Equal Rites | Terry Pratchett (" .. TICK .. ")")
+        "[Discworld #3] Equal Rites | Terry Pratchett (" .. TICK .. ")\n" ..
+        "[Only Audio Series #1] Listen (audio, 300 MB) | Someone")
 end)
 
-t.test("Authors list hides authors without ebooks", function()
+t.test("tapping an audiobook shows a message instead of the details page", function()
+    local b = Browser:new{}
+    b:onMenuSelect(b.item_table[1])
+    b:onMenuSelect(b.item_table[1])
+    _G.last_shown_widget = nil
+    local count = #shown_messages
+    local level = b.level
+    b:onMenuSelect(b.item_table[2])
+    t.eq(b.item_table[2].type, "audiobook")
+    t.eq(#shown_messages, count + 1)
+    t.eq(shown_messages[#shown_messages], "Audiobook – download not supported yet.")
+    t.eq(_G.last_shown_widget.is_details, nil)
+    t.eq(b.level, level)
+end)
+
+t.test("Authors list counts all books and hides authors with no books", function()
     local b = Browser:new{}
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[3])
-    t.eq(texts(b.item_table), "Stephen Baxter | 1\nTerry Pratchett | 3")
+    t.eq(texts(b.item_table), "Stephen Baxter | 1\nTerry Pratchett | 4\nSomeone | 1")
     b:onMenuSelect(b.item_table[1])
     local call = last_call("getFilteredLibraryItems")
     t.eq(call.args[2], H.makeFilter("authors", "a-sb"))
     t.eq(call.args[3], "media.metadata.title")
-    t.eq(texts(b.item_table), "The Long Earth | Terry Pratchett, Stephen Baxter")
+    t.eq(texts(b.item_table),
+        "The Long Earth | Terry Pratchett, Stephen Baxter\n" ..
+        "Audio Baxter (audio, 300 MB) | Stephen Baxter")
 end)
 
-t.test("Collections are sorted A to Z, empty ones hidden, books kept in order", function()
+t.test("Collections are sorted A to Z, counts include audiobooks, books kept in order", function()
     local b = Browser:new{}
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[4])
-    t.eq(texts(b.item_table), "Favourites | 2\nzebra picks | 1")
+    t.eq(texts(b.item_table), "Audio stuff | 1\nFavourites | 2\nzebra picks | 1")
     local before = #api_calls
-    b:onMenuSelect(b.item_table[1])
+    b:onMenuSelect(b.item_table[2])
     t.eq(b.level, "collection_books")
     t.eq(texts(b.item_table),
         "[Discworld #3] Equal Rites | Terry Pratchett (" .. TICK .. ")\n" ..
@@ -282,6 +326,7 @@ t.test("lists still load without read markers if progress fails", function()
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[1])
     t.eq(b.item_table[1].mandatory, "Terry Pratchett")
+    t.eq(b.item_table[2].mandatory, "Terry Pratchett")
     fail.progress = nil
 end)
 
@@ -301,7 +346,7 @@ t.test("tapping a book opens the details page", function()
     local b = Browser:new{}
     b:onMenuSelect(b.item_table[1])
     b:onMenuSelect(b.item_table[1])
-    b:onMenuSelect(b.item_table[2])
+    b:onMenuSelect(b.item_table[3])
     t.eq(_G.last_shown_widget.is_details, true)
     t.eq(_G.last_shown_widget.book_id, "2")
 end)

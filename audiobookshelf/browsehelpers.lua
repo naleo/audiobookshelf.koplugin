@@ -3,7 +3,7 @@ Pure helper functions for the library browser: no KOReader or network
 dependencies, so they can be tested off-device (see spec/).
 
 They turn Audiobookshelf API data into the rows shown in the browser:
-  left  ("text")      : [series info] Title
+  left  ("text")      : [series info] Title            (audiobooks: + " (audio, 412 MB)")
   right ("mandatory") : Author (read marker)
 ]]
 
@@ -56,15 +56,55 @@ function BrowseHelpers.hasEbook(item)
     return false
 end
 
---- Keep only items that have an ebook, preserving order.
-function BrowseHelpers.ebooksOnly(items)
+--- True when a library item has audio but no main ebook file ("audio-only").
+--- Minified items carry numAudioFiles / numTracks; expanded items carry audioFiles.
+function BrowseHelpers.isAudioOnly(item)
+    if BrowseHelpers.hasEbook(item) then return false end
+    local media = type(item) == "table" and item.media
+    if type(media) ~= "table" then return false end
+    if (tonumber(media.numAudioFiles) or 0) > 0 then return true end
+    if (tonumber(media.numTracks) or 0) > 0 then return true end
+    if type(media.audioFiles) == "table" and #media.audioFiles > 0 then return true end
+    return false
+end
+
+--- True when an item is shown in the browser: it has an ebook, or it is an audiobook
+--- (shown browse-only).
+function BrowseHelpers.isBrowsable(item)
+    return BrowseHelpers.hasEbook(item) or BrowseHelpers.isAudioOnly(item)
+end
+
+--- Keep only items the browser shows (ebooks and audiobooks), preserving order.
+function BrowseHelpers.browsableOnly(items)
     local out = {}
     for _, item in ipairs(items or {}) do
-        if BrowseHelpers.hasEbook(item) then
+        if BrowseHelpers.isBrowsable(item) then
             out[#out + 1] = item
         end
     end
     return out
+end
+
+--- Human-readable size in binary units, e.g. 412 MB or 1.4 GB. nil when unknown.
+function BrowseHelpers.friendlySize(bytes)
+    bytes = tonumber(bytes)
+    if not bytes or bytes <= 0 then return nil end
+    local kb, mb, gb = 1024, 1024 * 1024, 1024 * 1024 * 1024
+    if bytes >= gb then
+        return string.format("%.1f GB", bytes / gb)
+    elseif bytes >= mb then
+        return string.format("%d MB", math.floor(bytes / mb + 0.5))
+    elseif bytes >= kb then
+        return string.format("%d KB", math.floor(bytes / kb + 0.5))
+    end
+    return string.format("%d B", bytes)
+end
+
+--- Size of a library item in bytes (media.size, or the item's own size), or nil.
+function BrowseHelpers.itemSize(item)
+    if type(item) ~= "table" then return nil end
+    local media = type(item.media) == "table" and item.media or {}
+    return tonumber(media.size) or tonumber(item.size)
 end
 
 --- Index the /api/me/progress list by library item id and by book (media) id.
@@ -90,11 +130,13 @@ function BrowseHelpers.findProgress(index, item)
 end
 
 --- Read marker for a progress entry: the checkmark when finished, "NN%" while
---- reading (ebook progress only), or nil when unread / unknown.
-function BrowseHelpers.progressMarker(entry)
+--- reading or listening, or nil when not started / unknown.
+--- Ebooks use reading progress (ebookProgress); audiobooks use listening
+--- progress (progress) when `audio` is true.
+function BrowseHelpers.progressMarker(entry, audio)
     if type(entry) ~= "table" then return nil end
     if entry.isFinished then return BrowseHelpers.FINISHED_MARK end
-    local p = tonumber(entry.ebookProgress)
+    local p = tonumber(audio and entry.progress or entry.ebookProgress)
     if p and p > 0 then
         local pct = math.floor(p * 100)
         if pct < 1 then pct = 1 end
@@ -112,10 +154,11 @@ function BrowseHelpers.itemTitle(item)
     return title
 end
 
---- Build one book row.
---- opts.sequence  : series number to show as "[3] Title" (series view only)
+--- Build one book row (ebook or browse-only audiobook).
+--- opts.in_series : true inside a series view; then opts.sequence is shown as "[3] Title"
 --- otherwise the item's seriesName ("Discworld #3, City Watch #1") is shown as "[...] Title"
 --- opts.progress  : progress index from indexProgress()
+--- opts.audio_label: translated word for "audio" (defaults to "audio")
 function BrowseHelpers.bookRow(item, opts)
     opts = opts or {}
     local meta = (type(item.media) == "table" and type(item.media.metadata) == "table") and item.media.metadata or {}
@@ -135,8 +178,15 @@ function BrowseHelpers.bookRow(item, opts)
     end
     local text = prefix and ("[" .. prefix .. "] " .. title) or title
 
+    -- audiobooks are shown browse-only, marked "(audio, 412 MB)"
+    local audio = BrowseHelpers.isAudioOnly(item)
+    if audio then
+        local size = BrowseHelpers.friendlySize(BrowseHelpers.itemSize(item))
+        text = text .. " (" .. (opts.audio_label or "audio") .. (size and (", " .. size) or "") .. ")"
+    end
+
     local author = type(meta.authorName) == "string" and meta.authorName or ""
-    local marker = BrowseHelpers.progressMarker(BrowseHelpers.findProgress(opts.progress, item))
+    local marker = BrowseHelpers.progressMarker(BrowseHelpers.findProgress(opts.progress, item), audio)
     local right = author
     if marker then
         right = (author ~= "" and (author .. " ") or "") .. "(" .. marker .. ")"
@@ -146,7 +196,7 @@ function BrowseHelpers.bookRow(item, opts)
         id = item.id,
         text = text,
         mandatory = right ~= "" and right or nil,
-        type = "book",
+        type = audio and "audiobook" or "book",
     }
 end
 
@@ -173,12 +223,12 @@ local function author_name_set(author_name)
     return set
 end
 
---- Count ebooks per author, using the ebook item list (authorName is "A, B").
+--- Count books per author, using the library item list (authorName is "A, B").
 --- Returns a table author_id -> count. Author names that themselves contain ", "
 --- fall back to a plain substring match.
-function BrowseHelpers.countEbooksPerAuthor(authors, ebook_items)
+function BrowseHelpers.countBooksPerAuthor(authors, items)
     local name_sets = {}
-    for i, item in ipairs(ebook_items or {}) do
+    for i, item in ipairs(items or {}) do
         local meta = type(item.media) == "table" and item.media.metadata or {}
         name_sets[i] = { set = author_name_set(meta.authorName), raw = meta.authorName or "" }
     end
